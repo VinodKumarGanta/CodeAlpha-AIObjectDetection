@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time Object Tracking (Browser)</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.10.0/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.2/dist/coco-ssd.min.js"></script>
+    <style>
+        body {
+            margin: 0;
+            background: #0f172a;
+            color: #f8fafc;
+            font-family: 'Inter', system-ui, -apple-system, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+        }
+
+        .container {
+            position: relative;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+            border-radius: 12px;
+            overflow: hidden;
+            border: 1px solid #334155;
+        }
+
+        #webcam {
+            display: block;
+            width: 100%;
+            max-width: 800px;
+        }
+
+        #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        .info {
+            margin-top: 20px;
+            text-align: center;
+            width: 800px;
+        }
+
+        .stats {
+            display: flex;
+            gap: 20px;
+            justify-content: center;
+            margin-bottom: 10px;
+            font-size: 0.9rem;
+            color: #94a3b8;
+        }
+
+        .stats span {
+            color: #10b981;
+            font-weight: bold;
+        }
+
+        .detection-list {
+            background: #1e293b;
+            padding: 15px;
+            border-radius: 8px;
+            max-height: 150px;
+            overflow-y: auto;
+            text-align: left;
+            border: 1px solid #334155;
+        }
+
+        .detection-item {
+            padding: 4px 0;
+            border-bottom: 1px solid #334155;
+            display: flex;
+            justify-content: space-between;
+        }
+    </style>
+</head>
+
+<body>
+    <h1 style="margin-bottom: 10px; font-weight: 300;">Real-Time <span style="font-weight: 700; color: #10b981;">Object
+            Tracking</span></h1>
+
+    <div class="container">
+        <video id="webcam" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="info">
+        <div class="stats">
+            <div>FPS: <span id="fps">0</span></div>
+            <div>Objects: <span id="count">0</span></div>
+            <div>Threshold: <span id="thresh-val">0.50</span></div>
+        </div>
+        <div style="margin: 10px 0;">
+            <input type="range" id="threshold" min="0.1" max="0.9" step="0.05" value="0.50"
+                style="width: 200px; accent-color: #10b981;">
+            <label for="threshold" style="font-size: 0.8rem; color: #94a3b8; display: block;">Adjust Confidence
+                Threshold</label>
+        </div>
+        <div class="detection-list" id="detection-list">
+            <div style="color: #64748b; text-align: center;">Waiting for video stream...</div>
+        </div>
+    </div>
+
+    <script>
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const fpsDisplay = document.getElementById('fps');
+        const countDisplay = document.getElementById('count');
+        const listDisplay = document.getElementById('detection-list');
+        const thresholdInput = document.getElementById('threshold');
+        const thresholdValue = document.getElementById('thresh-val');
+
+        let model = null;
+        let lastTime = 0;
+        let activeTracks = [];
+        let nextTrackId = 1;
+        let currentThreshold = 0.50;
+        const MAX_TRACK_AGE = 15; // Hold ID for 15 frames if lost
+
+        thresholdInput.addEventListener('input', (e) => {
+            currentThreshold = parseFloat(e.target.value);
+            thresholdValue.innerText = currentThreshold.toFixed(2);
+        });
+
+        async function setupWebcam() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+                    audio: false
+                });
+                video.srcObject = stream;
+                return new Promise((resolve) => {
+                    video.onloadedmetadata = () => {
+                        canvas.width = video.videoWidth;
+                        canvas.height = video.videoHeight;
+                        resolve();
+                    };
+                });
+            } catch (err) {
+                alert("Webcam error! Check permissions.");
+            }
+        }
+
+        function getCentroid(bbox) {
+            return [bbox[0] + bbox[2] / 2, bbox[1] + bbox[3] / 2];
+        }
+
+        function dist(p1, p2) {
+            return Math.sqrt((p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2);
+        }
+
+        function iou(rectA, rectB) {
+            const x1 = Math.max(rectA[0], rectB[0]);
+            const y1 = Math.max(rectA[1], rectB[1]);
+            const x2 = Math.min(rectA[0] + rectA[2], rectB[0] + rectB[2]);
+            const y2 = Math.min(rectA[1] + rectA[3], rectB[1] + rectB[3]);
+            const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+            const combined = (rectA[2] * rectA[3]) + (rectB[2] * rectB[3]) - inter;
+            return inter / (combined || 1);
+        }
+
+        function getColor(label) {
+            let hash = 0;
+            for (let i = 0; i < label.length; i++) {
+                hash = label.charCodeAt(i) + ((hash << 5) - hash);
+            }
+            const h = Math.abs(hash % 360);
+            return `hsl(${h}, 70%, 50%)`;
+        }
+
+        function drawCorners(x, y, w, h, color) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 3;
+            const s = 12;
+
+            // Top Left
+            ctx.beginPath(); ctx.moveTo(x + s, y); ctx.lineTo(x, y); ctx.lineTo(x, y + s); ctx.stroke();
+            // Top Right
+            ctx.beginPath(); ctx.moveTo(x + w - s, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + s); ctx.stroke();
+            // Bottom Left
+            ctx.beginPath(); ctx.moveTo(x + s, y + h); ctx.lineTo(x, y + h); ctx.lineTo(x, y + h - s); ctx.stroke();
+            // Bottom Right
+            ctx.beginPath(); ctx.moveTo(x + w - s, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - s); ctx.stroke();
+        }
+
+        async function detect() {
+            if (!model) return;
+
+            const now = performance.now();
+            fpsDisplay.innerText = (1000 / (now - lastTime)).toFixed(1);
+            lastTime = now;
+
+            const rawPredictions = await model.detect(video);
+            const detections = rawPredictions.filter(p => p.score >= currentThreshold);
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Match Detections to Tracks
+            let usedDets = new Set();
+            activeTracks.forEach(track => {
+                let bestMatch = -1;
+                let bestScore = 0;
+
+                detections.forEach((det, i) => {
+                    if (usedDets.has(i) || det.class !== track.label) return;
+
+                    // Combine IoU and Proximity (Centroid Distance)
+                    const iouScore = iou(det.bbox, track.bbox);
+                    const d = dist(getCentroid(det.bbox), getCentroid(track.bbox));
+                    const proximityScore = Math.max(0, 1 - (d / 200)); // Within 200px
+                    const totalScore = (iouScore * 0.7) + (proximityScore * 0.3);
+
+                    if (totalScore > bestScore && totalScore > 0.25) {
+                        bestScore = totalScore;
+                        bestMatch = i;
+                    }
+                });
+
+                if (bestMatch !== -1) {
+                    track.bbox = detections[bestMatch].bbox;
+                    track.conf = Math.round(detections[bestMatch].score * 100);
+                    track.age = 0;
+                    usedDets.add(bestMatch);
+                } else {
+                    track.age++;
+                }
+            });
+
+            // Add New Tracks
+            detections.forEach((det, i) => {
+                if (!usedDets.has(i)) {
+                    activeTracks.push({
+                        id: nextTrackId++,
+                        bbox: det.bbox,
+                        label: det.class,
+                        conf: Math.round(det.score * 100),
+                        age: 0
+                    });
+                }
+            });
+
+            // Filter out old tracks
+            activeTracks = activeTracks.filter(t => t.age < MAX_TRACK_AGE);
+
+            countDisplay.innerText = activeTracks.filter(t => t.age === 0).length;
+            listDisplay.innerHTML = activeTracks.length ? '' : '<div style="color: #64748b; text-align: center;">No objects in view</div>';
+
+            activeTracks.forEach(track => {
+                if (track.age > 0) return; // Only draw fresh detections
+
+                const [x, y, w, h] = track.bbox;
+                const color = getColor(track.label);
+
+                // Drawing logic (Tint, Box, Corners, Label)
+                ctx.fillStyle = color.replace(')', ', 0.12)').replace('hsl', 'hsla');
+                ctx.fillRect(x, y, w, h);
+                ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.strokeRect(x, y, w, h);
+                drawCorners(x, y, w, h, color, 15, 4);
+
+                const label = `ID:${track.id} ${track.label} ${track.conf}%`;
+                ctx.font = 'bold 16px Inter, system-ui';
+                const tw = ctx.measureText(label).width;
+                ctx.fillStyle = 'rgba(0,0,0,0.95)'; ctx.fillRect(x, y - 28, tw + 12, 28);
+                ctx.fillStyle = '#ffffff'; // White text for better readability
+                ctx.fillText(label, x + 6, y - 8);
+
+                const item = document.createElement('div');
+                item.className = 'detection-item';
+                item.innerHTML = `<span>${track.label} <b>#${track.id}</b></span> <span>${track.conf}%</span>`;
+                listDisplay.appendChild(item);
+            });
+
+            requestAnimationFrame(detect);
+        }
+
+        async function init() {
+            // Load with mobilenet_v2 for best accuracy in-browser
+            model = await cocoSsd.load({ base: 'mobilenet_v2' });
+
+            // Lower default threshold for easier detection of small objects
+            currentThreshold = 0.35;
+            thresholdInput.value = 0.35;
+            thresholdValue.innerText = "0.35";
+
+            await setupWebcam();
+            detect();
+        }
+
+        init();
+    </script>
+</body>
+
+</html>

@@ -1,0 +1,9 @@
+*.pt
+*.onnx
+runs/
+__pycache__/
+.env
+.ipynb_checkpoints/
+*.mp4
+*.jpg
+*.png
